@@ -41,14 +41,13 @@ TimerHandle_t wifiReconnectTimer;
 
 //inisialisasi dari code sebelumnya
 int boot_trigger = 0;
-int tone_flag = 0;
 int status_lockey;
 String time_detail = "";
 String booking_command = "1";
-int command_flag = 0;
+int hold_command = 0;
 unsigned long send_interval  = 300000;//publish interval debugging
 unsigned long previousTime = 0;//millis buffer
-int restartespflag = 0;
+bool restartespflag = 1;
 //time local & NTP config
 const char* ntpServer = "id.pool.ntp.org";
 const long  gmtOffset_sec = 3600 * 8; //penyebab rtc kecepatan sejam
@@ -85,14 +84,14 @@ unsigned int parking_duration = 0;
 int obstacle = 0;
 int car_distance = 0;
 int previousTime2 = 0;
-bool flag_time = 0;
+bool booking_confirmation = 0;
 //deepsleep config
 #define uS_TO_S_FACTOR 1000000ULL  /* Conversion factor for micro seconds to seconds */
 #define TIME_TO_SLEEP_LONG  10800        /* Time ESP32 will go to sleep (in seconds) */
 #define TIME_TO_SLEEP_SHORT  10        /* Time ESP32 will go to sleep (in seconds) */
 
 //variable untuk HTTP x MQTT
-int post_flag = 0;
+int post_flag = 1;
 
 RTC_DATA_ATTR int bootCount = 0;
 RTC_DS1307 rtc;
@@ -101,25 +100,37 @@ String state = "1"; //string state to send
 
 //production code
 String imei = DEVICE_ID;
-String firmware_info = "v02_10_2021";
+String firmware_info = "v19_01_2022";
 
 //fitur di dalam code ini
 /* connection: mqtt x http
    Lockey info: bisa cek lockey info dari ip address (harus cek ip address dulu karena dhcp)
-   Handle booking: kalo lockey restart tapi ada mobil diatas  tetep deteksi ada booking
+   Handle booking: kalo lockey restart tapi ada mobil diatas dan limit switch 11 booking tetap ada
    Wifi connect flag: buat restart esp kalo ga connect wifi
    Mqtt connect flag: restart esp kalo ga connect mqtt
    jam nya GMT + 8
    ditambahkan alert restart yang dikirim menggunakan http, MQTT_flag == 0
-   buzzer off 
-   deepsleep 
+   buzzer off
+   deepsleep
+   alert BC BO
+   kirim buzzer status on/off
+   restart setiap periodik jika tidak ada booking
+   close bisa mendeteksi overclose atau normal close
 */
 
+//perbaikan yang dilakukan
+/*
+   state pada lokey tertahan ditarok sebelum publish_data
+   perubahan mekanisme : kirim alert vandal dulu baru melakukan action
+   flag_tone dihapus dan menggunakan flag_buzzer saja
+   command deepsleep == "sleep"
+   insiasi post_flag == 1 (HTTP)
+   sebelum post menggunakan HTTP, get request terlebih dahulu untuk cek booking
+*/
 
 
 String latitude = SECRET_LATITUDE;
 String longitude = SECRET_LONGITUDE;
-
 
 //addres EEPROM
 int status_lockey_addr = 9;
@@ -150,7 +161,7 @@ String style =
 String loginIndex =
   "<form name=loginForm>"
   "<h1>" DEVICE_ID "</h1>"
-  "<h2>v02_10_2021</>"
+  "<h2>v19_01_2022</>"
   "<input name=userid placeholder='User ID'> "
   "<input name=pwd placeholder=Password type=Password> "
   "<input type=submit onclick=check(this.form) class=btn value=Login></form>"
@@ -263,9 +274,9 @@ void get_request(String get_addr) {
     if (booking_command == "0") {
       opening();
       state = "0";
-      command_flag = 1;
+      hold_command = 1;
       booking_command = "1";
-      flag_time = 1;
+      booking_confirmation = 1;
     }
     if (restart_action == 1) {
       //disini fill step buat ngenormalin restart
@@ -295,19 +306,13 @@ void connectToWifi() {
   wifiConnectFlag = wifiConnectFlag + 1;
   Serial.print("Attempts connecting to Wi-Fi: ");
   Serial.println(wifiConnectFlag);
-  if (wifiConnectFlag == 5) {
+  if (wifiConnectFlag == 25) {
     wifiConnectFlag = 0;
+    digitalWrite(buzzer, LOW);
+    stopMovement();
     ESP.restart();
   }
-  //  IPAddress local_IP(192, 168, 0, 111);
-  //  IPAddress gateway(192, 168, 0, 1);
-  //  IPAddress subnet(255, 255, 255, 0);
-  //  IPAddress primaryDNS(8, 8, 8, 8);   //optional
-  //  IPAddress secondaryDNS(8, 8, 4, 4); //optional
 
-  //  if (!WiFi.config(local_IP, gateway, subnet, primaryDNS, secondaryDNS)) {
-  //    Serial.println("STA Failed to configure");
-  //  }
 }
 
 void connectToMqtt() {
@@ -316,8 +321,10 @@ void connectToMqtt() {
   mqttConnectFlag = mqttConnectFlag + 1;
   Serial.print("Attempts connecting to MQTT: ");
   Serial.println(mqttConnectFlag);
-  if (mqttConnectFlag == 5) {
+  if (mqttConnectFlag == 25) {
     mqttConnectFlag = 0;
+    digitalWrite(buzzer, LOW);
+    stopMovement();
     ESP.restart();
   }
 }
@@ -356,7 +363,7 @@ void onMqttConnect(bool sessionPresent) {
 
 void onMqttDisconnect(AsyncMqttClientDisconnectReason reason) {
   Serial.println("Disconnected from MQTT.");
-  mqtt_flag = 0;
+  //mqtt_flag = 0;
   post_flag = 1;
   if (WiFi.isConnected()) {
     get_request(get_addr); //ini perintah http ketika mqtt ke disconnect
@@ -394,13 +401,26 @@ void onMqttMessage(char* topic, char* payload, AsyncMqttClientMessageProperties 
   String mytopic = String(topic);
 
   if (mytopic == "/loki_command/" DEVICE_ID) {
-    if (hasil.substring(0, 4) == "open" ) {
+    if (hasil.substring(0, 4) == "open") {
       Serial.println("the command is opening");
       if (digitalRead(lm1) == 0 && digitalRead(lm2) == 0) {
-        flag_time = 1;
+        publish_data("bo");
+        booking_confirmation = 1;
         opening();
         state = "0";
-        command_flag = 1;
+        hold_command = 1;
+        booking_command = "1";
+        publish_data("ao");
+        Serial.println("opening success...");
+      }
+    } else if (hasil.substring(0, 5) == "open1") {
+      Serial.println("the command is opening");
+      if (digitalRead(lm1) == 0 && digitalRead(lm2) == 0) {
+        publish_data("bo");
+        booking_confirmation = 1;
+        opening();
+        state = "0";
+        hold_command = 1;
         booking_command = "1";
         publish_data("ao");
         Serial.println("opening success...");
@@ -420,14 +440,49 @@ void onMqttMessage(char* topic, char* payload, AsyncMqttClientMessageProperties 
     } else if (hasil.substring(0, 8) == "buzzeron") {
       flag_buzzer = 1;
       Serial.println("buzzer ON from myVeego");
-    } else if(hasil.substring(0) == "s") {
+    } else if (hasil.substring(0, 5) == "sleep") {
       esp_sleep_enable_timer_wakeup(TIME_TO_SLEEP_LONG * uS_TO_S_FACTOR);
       Serial.println("Going to sleep now");
       Serial.flush();
       esp_deep_sleep_start();
-    }else {
+    } else if (hasil.substring(0, 5) == "close") {
+      if (digitalRead(lm1) == 0 && digitalRead(lm2) == 1) {
+        publish_data("bc");
+        wakeup_closing();
+        booking_command = "1";
+        state = "1";
+        hold_command = 0;
+        publish_data("ac");
+        Serial.println("close done");
+        delay(2000);
+        ESP.restart();
+      }
+      else if (digitalRead(lm1) == 1 && digitalRead(lm2) == 1) {
+        publish_data("bc");
+        wakeup_closing();
+        booking_command = "1";
+        state = "1";
+        hold_command = 0;
+        publish_data("ac");
+        Serial.println("close done");
+        delay(2000);
+        ESP.restart();
+      }
+      else if (digitalRead(lm1) == 1 && digitalRead(lm2) == 0){
+        publish_data("bc");
+        overclose_closing();
+        booking_command = "1";
+        state = "1";
+        hold_command = 0;
+        publish_data("ac");
+        Serial.println("close done");
+        delay(2000);
+        ESP.restart();
+      }
+    } else {
       Serial.println("command not available");
     }
+
   } else if (mytopic == "/loki_setdelay/" DEVICE_ID) {
     close_time = hasil.toInt();
   } else if (mytopic == "/loki_setlatlong/" DEVICE_ID) {
@@ -474,7 +529,7 @@ float battery_data() {
 }
 
 void publish_data(String datatype) {
-  if (digitalRead(lm1) == 1 && digitalRead(lm2) == 1) {
+  if (digitalRead(lm1) == 1 && digitalRead(lm2) ==   1) {
     state = "0";
   }
 
@@ -486,7 +541,7 @@ void publish_data(String datatype) {
     time_detail = String(time.timestamp(DateTime::TIMESTAMP_FULL));
     Serial.println(time_detail);
     float  databat = battery_data();
-    String str = datatype + "," + String(databat) + "," + String(state) + "," + String(car_distance) + "," + String(!obstacle) + "," + time_detail + "," + latitude + "," + longitude + "," + String(rssi) + "," + imei ;
+    String str = datatype + "," + String(databat) + "," + String(state) + "," + String(car_distance) + "," + String(!obstacle) + "," + time_detail + "," + latitude + "," + longitude + "," + String(rssi) + "," + imei + "," + String(flag_buzzer) ;
     const char* tosend = str.c_str();
     Serial.println(tosend);
     int16_t packetIdPub1 = mqttClient.publish("/loki_data/" DEVICE_ID, 1, true, tosend);
@@ -501,21 +556,22 @@ void publish_data(String datatype) {
     time_detail = String(time.timestamp(DateTime::TIMESTAMP_FULL));
     Serial.println(time_detail);
     float  databat = battery_data();
-    String str = datatype + "," + String(databat) + "," + String(state) + "," + String(car_distance) + "," + String(!obstacle) + "," + time_detail + "," + latitude + "," + longitude + "," + String(rssi) + "," + imei ;
+    Serial.println("before get");
+    get_request(get_addr);
+    Serial.println("after get");
+    Serial.println("sending data with HTTP");
+    String str = datatype + "," + String(databat) + "," + String(state) + "," + String(car_distance) + "," + String(!obstacle) + "," + time_detail + "," + latitude + "," + longitude + "," + String(rssi) + "," + imei + "," + String(flag_buzzer) ;
     post_request(str);
   }
 }
 
-void wakeup_closing(int flag_tone) {
-  unsigned int breaking = 5000;
+void wakeup_closing() {
+  unsigned int breaking = 3000;
   unsigned int breaktrigger = millis();
   while (1) {
-    if (flag_tone == 1 && flag_buzzer == 1) {
+    if (flag_buzzer == 1) {
       Serial.println("buzzer on");
       digitalWrite(buzzer, HIGH);
-    } else if (flag_tone == 0 && flag_buzzer == 1) {
-      Serial.println("buzzer off");
-      digitalWrite(buzzer, LOW);
     } else {
       Serial.println("buzzer off from myVeego1");
       digitalWrite(buzzer, LOW);
@@ -532,10 +588,12 @@ void wakeup_closing(int flag_tone) {
       Serial.println("back to opening");
       digitalWrite(buzzer, LOW);
       Serial.println("lokey tertahan");
+      stopMovement();
+      delay(2000);
+      state = "0";
       publish_data("al4");
       opening();
-      state = "0";
-      delay(15000);
+      delay(10800000);
       ESP.restart();
       break;
     }
@@ -543,25 +601,20 @@ void wakeup_closing(int flag_tone) {
     if (digitalRead(lm1) == 0 && digitalRead(lm2) == 0 ) {
       digitalWrite(buzzer, LOW);
       stopMovement();
-      tone_flag = 0;
       break;
     }
   }
 }
 
 
-void overclose_closing(int flag_tone) {
+void overclose_closing() {
   obstacle = distance();
   unsigned int breaking = 5000;
   unsigned int breaktrigger = millis();
   while (1) {
-    if (flag_tone == 1 && flag_buzzer == 1) {
+    if (flag_buzzer == 1) {
       Serial.println("buzzer on");
       digitalWrite(buzzer, HIGH);
-    }
-    else if (flag_tone == 0 && flag_buzzer == 1) {
-      Serial.println("buzzer off");
-      digitalWrite(buzzer, LOW);
     }
     else {
       Serial.println("buzzer off from myVeego2");
@@ -612,7 +665,9 @@ int distance() {
   digitalWrite(trigger, LOW); // Send pin low again
   car_distance = pulseIn(echo, HIGH, 26000); // Read in times pulse
   car_distance = car_distance / 58; //C
-  if (car_distance > 100) {
+  Serial.print("ultra distance: ");
+  Serial.println(car_distance);
+  if (car_distance > 100  || car_distance == 0) {
     return 0;
   } else {
     return 1;
@@ -665,6 +720,9 @@ void setup() {
   rtc.begin();
   Serial.setTimeout(500);
 
+  digitalWrite(buzzer, LOW);
+  stopMovement();
+
   configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
   printLocalTime();
 
@@ -680,7 +738,7 @@ void setup() {
 
   connectToWifi();
 
-  if (!MDNS.begin(host)) { //http://esp32.local
+  if (!MDNS.begin(host)) {
     Serial.println("Error setting up MDNS responder!");
     while (1) {
       delay(1000);
@@ -722,7 +780,6 @@ void setup() {
     }
   });
   server.begin();
-
 }
 
 void loop() {
@@ -731,28 +788,70 @@ void loop() {
   Serial.print("post_flag: ");
   Serial.println(post_flag);
   server.handleClient();
-  if (restartespflag == 0 && mqtt_flag == 1) {
+  if (restartespflag == 1 && mqtt_flag == 1) {
     Serial.println("Preparing MQTT");
-    delay(10000); //delay 10 detik tunggu mqtt aktif
+    delay(7000); //delay 7 detik tunggu mqtt aktif
+    //    obstacle = distance();
+    //    if(!obstacle){
+    //      publish_data("bc");
+    //      wakeup_closing();
+    //      booking_command = "1";
+    //      state = "1";
+    //      hold_command = 0;
+    //      publish_data("ac");
+    //      Serial.println("close done");
+    //      delay(2000);
+    //      }
+    Serial.println("before get al3");
+    get_request(get_addr);
+    Serial.println("after get al3");
     publish_data("al3");
-    restartespflag = 1;
+    restartespflag = 0;
   }
-  else if (restartespflag == 0 && mqtt_flag == 0) {
+  else if (restartespflag == 1 && mqtt_flag == 0) {
     Serial.println("Preparing MQTT");
-    delay(10000); //delay 10 detik tunggu mqtt aktif
+    delay(7000); //delay 7 detik tunggu mqtt aktif
+    //        obstacle = distance();
+    //    if(!obstacle){
+    ////      publish_data("bc");
+    //      wakeup_closing();
+    //      booking_command = "1";
+    //      state = "1";
+    ////      hold_command = 0;
+    ////      publish_data("ac");
+    //      Serial.println("close done");
+    //      delay(2000);
+    //      }
+    Serial.println("before get al3 2");
+    get_request(get_addr);
+    Serial.println("after get al3 2");
     publish_data("al3");
-    restartespflag = 1;
+    restartespflag = 0;
   }
   if (mqtt_flag == 1) {
+    //        obstacle = distance();
+    //    if(!obstacle){
+    //      publish_data("bc");
+    //      wakeup_closing();
+    //      booking_command = "1";
+    //      state = "1";
+    //      hold_command = 0;
+    //      publish_data("ac");
+    //      Serial.println("close done");
+    //      delay(2000);
+    //      }
+    Serial.println("before get al5");
+    get_request(get_addr);
+    Serial.println("after get al5");
     publish_data("al5");
     mqtt_flag = 0;
   }
 
   if (opening_flag == 1) {
-    if (flag_time == 1) {
+    if (booking_confirmation == 1) {
       Serial.println("waiting for parking....");
       delay(close_time);
-      flag_time = 0;
+      booking_confirmation = 0;
     }
     else {
       obstacle = distance();
@@ -765,21 +864,22 @@ void loop() {
       Serial.print("obstacle: ");
       Serial.println(obstacle);
       Serial.print("command flag : ");
-      Serial.println(command_flag);
+      Serial.println(hold_command);
       Serial.print("close time: ");
       Serial.println(close_time);
 
       if (!obstacle) {
         Serial.println("no car detected");
         if (digitalRead(lm1) == 1 && digitalRead(lm2) == 1) {
-          if (command_flag) {
+          if (hold_command) {
             Serial.println("hold 3 seconds before car going out");
             delay(3000);
           }
-          wakeup_closing(1);
+          publish_data("bc");
+          wakeup_closing();
           booking_command = "1";
           state = "1";
-          command_flag = 0;
+          hold_command = 0;
           publish_data("ac");
           Serial.println("close done");
 
@@ -788,56 +888,55 @@ void loop() {
           digitalWrite(buzzer, LOW);
 
         } else if (digitalRead(lm1) == 1 && digitalRead(lm2) == 0) {
-          overclose_closing(1);
           state = "1";
-          command_flag = 0;
+          hold_command = 0;
           publish_data("al2");
+          overclose_closing();
           Serial.println("vandal close ccw done");
 
         } else {
-          wakeup_closing(1);
-          command_flag = 0;
+          hold_command = 0;
           state = "1";
           publish_data("al");
+          wakeup_closing();
           Serial.println("vandal close cw done");
         }
 
       } else {
         Serial.println("car detected");
         if (digitalRead(lm1) ==  1 && digitalRead(lm2) == 0) {
-          int flag_tone = 1;
-          if (flag_buzzer == 1 && flag_tone == 1) {
+          if (flag_buzzer == 1) {
             digitalWrite(buzzer, HIGH);
             Serial.println("buzzer on because of vandal");
-          } else if (flag_buzzer == 0 && flag_tone == 1) {
-            flag_tone = 0;
+          } else if (flag_buzzer == 0) {
             digitalWrite(buzzer, LOW);
             Serial.println("buzzer off from MyVeego3");
           }
         } else if (digitalRead(lm1) ==  0 && digitalRead(lm2) == 1) {
-          int flag_tone = 1;
-          if (flag_buzzer == 1 && flag_tone == 1) {
+          if (flag_buzzer == 1) {
             digitalWrite(buzzer, HIGH);
             Serial.println("buzzer on because of vandal");
-          } else if (flag_buzzer == 0 && flag_tone == 1) {
-            flag_tone = 0;
+          } else if (flag_buzzer == 0) {
             digitalWrite(buzzer, LOW);
             Serial.println("buzzer off from MyVeego4");
           }
-        } else if ((digitalRead(lm1) && digitalRead(lm2)) && !command_flag)  {
+        } else if ((digitalRead(lm1) && digitalRead(lm2)) && !hold_command)  {
           //    digitalWrite(buzzer, HIGH);
           //    Serial.println("buzzering on because vandal");
         } else {
-          int flag_tone = 0;
           Serial.println("buzzer off");
           digitalWrite(buzzer, LOW);
         }
       }
 
       if (millis() - previousTime >= send_interval) { //send periodik
+        Serial.println("prepar to periodic sending");
         publish_data("pr");
         previousTime = millis();
         Serial.println("data published");
+        if (state == "1") {
+          ESP.restart();
+        }
       } else {
         Serial.println("waiting to publish");
       }
