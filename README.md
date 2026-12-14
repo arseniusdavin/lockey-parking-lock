@@ -138,6 +138,10 @@ The login on the firmware update page runs in the browser, so it does not really
 
 Open `lockey_nano_fmb130` in the Arduino IDE, choose **Arduino Nano** and upload. It needs no extra libraries. The FMB130 is set up separately with the Teltonika Configurator, and its settings are not in this repo.
 
+## About the commit history
+
+The commits from 2021 are from my original repository, with their original dates. I replaced the passwords, access tokens, server addresses, device IDs and locations in them. The original January 2022 code was added later, when I organized the project.
+
 ## Rights
 
-Lockey was an AGIT product, and the HTTP version existed before my task. This code is shown as part of my portfolio. It has no open-source license, so please do not reuse it.
+Lockey was an AGIT product that has been discontinued, and the HTTP version existed before my task. AGIT allowed me to show this code as part of my portfolio. It has no open-source license, so please do not reuse it.
